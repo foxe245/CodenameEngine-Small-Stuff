@@ -2,8 +2,11 @@ package funkin.backend.system.modules;
 
 import flixel.FlxState;
 import funkin.backend.assets.ModsFolder;
+import funkin.backend.scripting.ModState;
 import funkin.backend.scripting.Script;
 import funkin.backend.scripting.ScriptPack;
+import funkin.backend.system.Conductor;
+import funkin.editors.charter.Charter;
 import funkin.menus.MainMenuState;
 import haxe.CallStack;
 import haxe.CallStack.StackItem;
@@ -28,6 +31,26 @@ import openfl.geom.ColorTransform;
 import openfl.ui.Keyboard;
 import openfl.geom.Rectangle;
 
+typedef RestartPoint = {
+
+	var kind:String;
+	var className:String;
+
+	var song:String;
+	var difficulty:String;
+	var variation:String;
+	var opponentMode:Bool;
+	var coopMode:Bool;
+	var isStoryMode:Bool;
+	var chartingMode:Bool;
+	var storyPlaylist:Array<String>;
+
+	var modStateName:String;
+	var modStateData:Dynamic;
+
+	var position:Float;
+}
+
 /**
  * Keeps the game window open when something throws, and draws an in-game screen instead of the native crash dialog.
  * `Main.new` calls `init()` before the Flixel loop starts.
@@ -36,9 +59,14 @@ final class CrashHandler {
 	/** While true, `FunkinGame` does not update the state that just crashed. */
 	public static var blocking:Bool = false;
 
+	public static var history:Array<RestartPoint> = [];
+	public static var current:RestartPoint = null;
+	static inline var HISTORY_MAX:Int = 5;
+
 	static var overlay:CrashOverlay;
 	static var recovered:Bool = false;
 	static var installed:Bool = false;
+	static var pendingPoint:RestartPoint = null;
 
 	public static function init() {
 		if (installed || Lib.current == null || Lib.current.loaderInfo == null) return;
@@ -50,7 +78,8 @@ final class CrashHandler {
 		#elseif hl
 		hl.Api.setErrorHandler(onError);
 		#end
-		//trace("CrashHandler Init!! yeeeessss");
+
+		FlxG.signals.postStateSwitch.add(onStateStarted);
 	}
 
 	public static function onUncaughtError(e:UncaughtErrorEvent) {
@@ -72,9 +101,181 @@ final class CrashHandler {
 	}
 	#end
 
+	static function onStateStarted():Void {
+		if (blocking) return;
+		var point = capture(FlxG.state);
+		if (point == null) return;
+
+		current = point;
+		history.push(point);
+		while (history.length > HISTORY_MAX) history.shift();
+
+		if (pendingPoint != null) {
+			var wanted = pendingPoint;
+			pendingPoint = null;
+			applyPosition(wanted);
+		}
+	}
+
+	static function capture(state:FlxState):RestartPoint {
+		if (state == null) return null;
+
+		var point:RestartPoint = {
+			kind: "class",
+			className: Type.getClassName(Type.getClass(state)),
+			song: null,
+			difficulty: null,
+			variation: null,
+			opponentMode: false,
+			coopMode: false,
+			isStoryMode: false,
+			chartingMode: false,
+			storyPlaylist: [],
+			modStateName: null,
+			modStateData: null,
+			position: 0
+		};
+
+		try {
+			if (state is ModState) {
+				point.kind = "mod";
+				var mod:Dynamic = state;
+				point.modStateName = Reflect.field(mod, "stateName");
+				if (point.modStateName == null) point.modStateName = Reflect.field(mod, "scriptName");
+				point.modStateData = Reflect.field(mod, "data");
+			} else if (state is PlayState) {
+				point.kind = "play";
+				fillSongInfo(point);
+			} else if (state is Charter) {
+				point.kind = "chart";
+				fillSongInfo(point);
+			}
+		} catch (err:Dynamic) {
+			trace('Could not save restart info: $err');
+		}
+		return point;
+	}
+
+	static function fillSongInfo(point:RestartPoint):Void {
+		if (PlayState.SONG != null && PlayState.SONG.meta != null)
+			point.song = PlayState.SONG.meta.name;
+		point.difficulty = PlayState.difficulty;
+		point.variation = PlayState.variation;
+		point.opponentMode = PlayState.opponentMode;
+		point.coopMode = PlayState.coopMode;
+		point.isStoryMode = PlayState.isStoryMode;
+		point.chartingMode = PlayState.chartingMode;
+		point.storyPlaylist = PlayState.storyPlaylist != null ? PlayState.storyPlaylist.copy() : [];
+	}
+
+	static function capturePosition():Void {
+		if (current == null) return;
+		try {
+			var pos:Float = Conductor.songPosition;
+			current.position = (Math.isNaN(pos) || !Math.isFinite(pos) || pos < 0) ? 0 : pos;
+		} catch (_:Dynamic) {}
+	}
+
+	static function buildState(point:RestartPoint):FlxState {
+		if (point == null) return null;
+
+		switch (point.kind) {
+			case "play":
+				if (point.song == null || PlayState.SONG == null) return null;
+				// PlayState keeps its settings in statics, so put them back and make a fresh instance.
+				PlayState.difficulty = point.difficulty;
+				PlayState.variation = point.variation;
+				PlayState.opponentMode = point.opponentMode;
+				PlayState.coopMode = point.coopMode;
+				PlayState.isStoryMode = point.isStoryMode;
+				PlayState.chartingMode = point.chartingMode;
+				PlayState.storyPlaylist = point.storyPlaylist.copy();
+				return new PlayState();
+
+			case "chart":
+				if (point.song == null) return null;
+				return new Charter(point.song, point.difficulty, point.variation, true);
+
+			case "mod":
+				if (point.modStateName == null) return null;
+				return new ModState(point.modStateName, point.modStateData);
+
+			default:
+				var cls = Type.resolveClass(point.className);
+				if (cls == null) return null;
+				return cast Type.createInstance(cls, []);
+		}
+	}
+
+	static function applyPosition(point:RestartPoint):Void {
+		if (point.kind != "chart" || point.position <= 0) return;
+		FlxG.signals.postUpdate.addOnce(function() {
+			try {
+				Conductor.songPosition = point.position;
+				if (FlxG.sound != null && FlxG.sound.music != null)
+					FlxG.sound.music.time = point.position;
+			} catch (err:Dynamic) {
+				trace('Could not restore song position: $err');
+			}
+		});
+	}
+
+	static function describePoint(point:RestartPoint):String {
+		if (point == null) return "unknown";
+		var time = formatTime(point.position);
+		var diff = point.difficulty != null ? point.difficulty : "?";
+		if (point.variation != null && point.variation != "") diff += '/${point.variation}';
+		return switch (point.kind) {
+			case "play": 'PlayState: ${point.song} ($diff) at $time';
+			case "chart": 'Charter: ${point.song} ($diff) at $time';
+			case "mod": 'ModState: ${point.modStateName}';
+			default: point.className;
+		}
+	}
+
+	static function formatTime(ms:Float):String {
+		var total = Std.int(Math.max(0, ms) / 1000);
+		var secs = total % 60;
+		return (Std.int(total / 60)) + ":" + (secs < 10 ? "0" : "") + secs;
+	}
+
 	// Close the game.
 	public static function quitGame():Void {
 		try openfl.system.System.exit(0) catch (_:Dynamic) {}
+	}
+
+	public static function resetState():Void {
+		if (recovered) return;
+		recovered = true;
+
+		var point = current;
+
+		try {
+			if (FlxG.keys != null) FlxG.keys.reset();
+		} catch (_:Dynamic) {}
+
+		var next:FlxState = null;
+		try {
+			next = buildState(point);
+		} catch (err:Dynamic) {
+			trace('Could not rebuild ${describePoint(point)}: $err');
+		}
+		var restored = next != null;
+		if (!restored) next = new MainMenuState();
+
+		try {
+			MusicBeatState.skipTransIn = MusicBeatState.skipTransOut = true;
+			pendingPoint = restored ? point : null;
+			FlxG.switchState(next);
+		} catch (err:Dynamic) {
+			trace('Could not reset state: $err');
+			pendingPoint = null;
+			recovered = false;
+			return;
+		}
+
+		blocking = false;
+		if (overlay != null) overlay.dismiss();
 	}
 
 	// Reset the mod
@@ -107,6 +308,8 @@ final class CrashHandler {
 		if (blocking) return;
 		blocking = true;
 		recovered = false;
+
+		capturePosition();
 
 		var report = formatReport(message, stack);
 		trace(report);
@@ -246,6 +449,7 @@ class CrashOverlay extends Sprite {
 	var slices:Shape;
 	var info:Bitmap;
 	var quitButton:CrashButton;
+	var resetStateButton:CrashButton;
 	var resetButton:CrashButton;
 	var fullText:String;
 	var fieldWidth:Float = -1;
@@ -310,6 +514,10 @@ class CrashOverlay extends Sprite {
 			if (dismissing || elapsed < 0.45) return;
 			CrashHandler.quitGame();
 		});
+		resetStateButton = new CrashButton("RESET STATE", 0xFF1F6E3A, 0xFF3AB35F, function() {
+			if (dismissing || elapsed < 0.45) return;
+			CrashHandler.resetState();
+		});
 		resetButton = new CrashButton("RESET MOD", 0xFF1F3A6E, 0xFF3A5FB3, function() {
 			if (dismissing || elapsed < 0.45) return;
 			CrashHandler.resetMod();
@@ -323,6 +531,7 @@ class CrashOverlay extends Sprite {
 		addChild(slices);
 		addChild(info);
 		addChild(quitButton);
+		addChild(resetStateButton);
 		addChild(resetButton);
 	}
 
