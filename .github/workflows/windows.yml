@@ -8,11 +8,16 @@ env:
   HAXE_VERSION: 4.3.7
   HXCPP_COMPILE_CACHE: ${{ github.workspace }}/.hxcpp_cache
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     name: Windows Build
     permissions: write-all
     runs-on: windows-2022
+    timeout-minutes: 120
     steps:
       - name: Pulling the new commit
         uses: actions/checkout@v7
@@ -34,6 +39,18 @@ jobs:
         run: |
           haxelib --always --quiet --global --skip-dependencies update haxelib
           haxe -cp commandline -D analyzer-optimize --run Main setup -si --no-vscheck --no-gitcheck
+      - name: Verifying installed libraries
+        shell: pwsh
+        run: |
+          # Setup.hx ignores failed haxelib/git commands, so check that everything actually got installed.
+          $required = @('hxcpp','openfl','lime','flixel','flixel-addons','flixel-animate','hscript-improved','hxWebSockets','hxdiscord_rpc','hxvlc','foxlite','hxcpp-debug-server','markdown','nape-haxe4','hxp','format')
+          $missing = $required | Where-Object { -not (Test-Path ".haxelib/$_") }
+          if ($missing) {
+            Write-Host "::error::Library setup failed, missing: $($missing -join ', ')"
+            haxelib list
+            exit 1
+          }
+          haxelib list
       - name: Building the game
         run: |
           haxelib run lime build windows -DCOMPILE_EXPERIMENTAL -DHXCPP_OPTIMIZE_LINK
